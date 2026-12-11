@@ -4,6 +4,7 @@ import { code, integer, text, choice, object, conflict, requireFact, notFound, r
 import { register, revise, recordScan, declarationSummary } from '../freight/declarations.js';
 import { decideDeclaration, inspectParcel, readiness } from '../freight/checkpoint.js';
 import { allocate, release, dispatch, frozenHandoff, flightUsage, flightCatalog } from '../freight/ramp.js';
+import { bookGroup, handGroup, expiredGroups } from '../freight/groups.js';
 
 const tables = String.raw`
   PRAGMA foreign_keys = ON;
@@ -29,12 +30,24 @@ const tables = String.raw`
     flight TEXT NOT NULL, json TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS flight_receipts ON receipts(flight, receipt);
+  CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY, json TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS group_journal (
+    seq INTEGER PRIMARY KEY, request TEXT NOT NULL UNIQUE,
+    digest TEXT NOT NULL, group_id TEXT NOT NULL, action TEXT NOT NULL,
+    stamp TEXT NOT NULL, response TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS group_events ON group_journal(group_id, seq DESC);
 `;
 
 const permits = {
   register: 'warehouse', revise: 'warehouse', scan: 'warehouse',
-  decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp'
+  decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp',
+  bookGroup: 'ramp', groupDispatch: 'ramp'
 };
+
+const groupActions = new Set(['bookGroup', 'groupDispatch']);
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -51,7 +64,7 @@ function digest(input) {
 export function summary(parcel, version) {
   const load = readiness(parcel);
   const waiting = parcel.stage === 'open' ? load.waiting : parcel.stage;
-  return {
+  const record = {
     id: parcel.id,
     version,
     revision: parcel.revision,
@@ -63,6 +76,8 @@ export function summary(parcel, version) {
     pendingLines: load.pendingLines,
     ...declarationSummary(parcel)
   };
+  if (parcel.allocation?.group) record.group = parcel.allocation.group;
+  return record;
 }
 
 function validateCommand(input) {
@@ -74,6 +89,16 @@ function validateCommand(input) {
   integer(input.version, '工单版本', 0, Number.MAX_SAFE_INTEGER);
   requireFact(input.role === permits[input.action], 'WRONG_ROLE', '该岗位不能提交这项操作');
   return input;
+}
+
+function validateShape(input) {
+  object(input, '操作', ['request', 'parcel', 'version', 'role', 'action', 'data']);
+  code(input.request, '请求号');
+  code(input.parcel, '货箱');
+  choice(input.role, '岗位', Object.keys(roles));
+  choice(input.action, '操作类型', Object.keys(permits));
+  integer(input.version, '工单版本', 0, Number.MAX_SAFE_INTEGER);
+  requireFact(input.role === permits[input.action], 'WRONG_ROLE', '该岗位不能提交这项操作');
 }
 
 export class Ledger {
@@ -100,6 +125,65 @@ export class Ledger {
       .map(row => JSON.parse(row.json));
   }
 
+  allGroups() {
+    return this.database.prepare('SELECT json FROM groups').all().map(row => JSON.parse(row.json));
+  }
+
+  groupRow(id) {
+    const row = this.database.prepare('SELECT json FROM groups WHERE id=?').get(code(id, '团组单号'));
+    return row ? JSON.parse(row.json) : null;
+  }
+
+  liveGroupIds(now) {
+    return new Set(this.allGroups()
+      .filter(group => group.stage === 'active' && Date.parse(group.deadline) >= Date.parse(now))
+      .map(group => group.id));
+  }
+
+  settleExpired(now) {
+    const stale = expiredGroups(this.allGroups(), now);
+    if (!stale.length) return;
+    for (const group of stale) {
+      for (const member of group.members) {
+        const row = this.versioned(member.parcel);
+        const parcel = JSON.parse(row.json);
+        if (parcel.stage === 'allocated' && parcel.allocation?.group === group.id) {
+          this.upsertParcel({ ...parcel, stage: 'open', allocation: null }, row.version);
+        }
+      }
+      this.database.prepare('UPDATE groups SET json=? WHERE id=?')
+        .run(JSON.stringify({ ...group, stage: 'expired', settledAt: now }), group.id);
+    }
+  }
+
+  // Clock-driven expiry commits on its own so a later command rollback cannot
+  // resurrect capacity already returned to the flight pool.
+  settleOutside(now) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      this.settleExpired(now);
+      this.database.exec('COMMIT');
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  groupEpoch() {
+    return this.database.prepare('SELECT COALESCE(MAX(seq),0) value FROM group_journal').get().value;
+  }
+
+  upsertParcel(parcel, currentVersion) {
+    const version = currentVersion + 1;
+    const record = summary(parcel, version);
+    this.database.prepare(`
+      INSERT INTO parcels(id,version,stage,waiting,flight,json) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version, stage=excluded.stage,
+        waiting=excluded.waiting, flight=excluded.flight, json=excluded.json
+    `).run(parcel.id, version, parcel.stage, record.waiting, record.allocation, JSON.stringify(parcel));
+    return { parcel: record, version };
+  }
+
   decide(current, input, stamp) {
     const { action, data, role } = input;
     switch (action) {
@@ -108,15 +192,20 @@ export class Ledger {
       case 'scan': return recordScan(current, data, role);
       case 'decide': return decideDeclaration(current, data, role);
       case 'inspect': return inspectParcel(current, data, role);
-      case 'allocate': return allocate(current, data, this.flightParcels(data?.flight ?? ''));
+      case 'allocate': {
+        const now = this.clock().toISOString();
+        return allocate(current, data, this.flightParcels(data?.flight ?? ''), this.liveGroupIds(now));
+      }
       case 'release': return release(current, data);
       case 'dispatch': return dispatch(current, data, role, stamp);
     }
   }
 
   execute(command) {
+    if (groupActions.has(command?.action)) return this.executeGroup(command);
     const input = validateCommand(command);
     const fingerprint = digest(input);
+    this.settleOutside(this.clock().toISOString());
     this.database.exec('BEGIN IMMEDIATE');
     try {
       const prior = this.database.prepare('SELECT digest,response FROM journal WHERE request=?').get(input.request);
@@ -161,6 +250,79 @@ export class Ledger {
     }
   }
 
+  executeGroup(command) {
+    validateShape(command);
+    const input = command;
+    // The anchor version is an optimistic lock, not part of the idempotent
+    // payload: a weak-network retry may still carry the version seen before
+    // the first attempt advanced the member's parcel.
+    const fingerprint = digest({
+      request: input.request, parcel: input.parcel, role: input.role,
+      action: input.action, data: input.data
+    });
+    const now = this.clock().toISOString();
+    this.settleOutside(now);
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const prior = this.database.prepare('SELECT digest,response FROM group_journal WHERE request=?')
+        .get(input.request);
+      if (prior) {
+        conflict(prior.digest === fingerprint, 'REQUEST_REUSED', '请求号已被另一项操作使用');
+        this.database.exec('COMMIT');
+        return { ...JSON.parse(prior.response), replayed: true };
+      }
+
+      const rows = new Map(this.database.prepare('SELECT id,version,json FROM parcels').all()
+        .map(row => [row.id, row]));
+      const stamp = now;
+      let result;
+      if (input.action === 'bookGroup') {
+        const existing = this.groupRow(input.data?.group ?? '');
+        conflict(!existing || existing.stage !== 'active', 'GROUP_EXISTS', '团组单号已存在有效订舱');
+        const flight = input.data?.flight ?? '';
+        result = bookGroup(input.data, new Map([...rows].map(([id, row]) => [id, JSON.parse(row.json)])),
+          this.flightParcels(flight), this.liveGroupIds(now), now);
+      } else {
+        const group = this.groupRow(input.data?.group ?? '');
+        requireFact(group, 'UNKNOWN_GROUP', '团组承诺不存在或已清理');
+        result = handGroup(group, input.data,
+          new Map([...rows].map(([id, row]) => [id, JSON.parse(row.json)])), input.role, now);
+      }
+
+      // The anchor exists for real commands; replay requests may reference a box
+      // whose later state changed, and they are answered before this check.
+      const anchor = this.versioned(input.parcel);
+      if (!anchor) throw notFound('货箱');
+      conflict(input.version === anchor.version, 'STALE_VERSION', '操作前请刷新当前货箱',
+        { currentVersion: anchor.version });
+
+      const records = [];
+      for (const [id, parcel] of result.updates) {
+        records.push(this.upsertParcel(parcel, rows.get(id).version));
+      }
+      this.database.prepare('INSERT INTO groups(id,json) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json')
+        .run(result.group.id, JSON.stringify(result.group));
+      for (const parcel of result.updates.values()) {
+        if (parcel.dispatch) this.saveReceipt(parcel);
+      }
+
+      const response = {
+        group: this.groupView(result.group),
+        parcels: records.map(record => record.parcel),
+        stamp
+      };
+      this.database.prepare(`
+        INSERT INTO group_journal(request,digest,group_id,action,stamp,response)
+        VALUES (?,?,?,?,?,?)
+      `).run(input.request, fingerprint, result.group.id, input.action, stamp, JSON.stringify(response));
+      this.database.exec('COMMIT');
+      return { ...response, replayed: false };
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   saveReceipt(parcel) {
     const receipt = frozenHandoff(parcel);
     const exists = this.database.prepare('SELECT parcel FROM receipts WHERE receipt=?').get(receipt.receipt);
@@ -169,12 +331,54 @@ export class Ledger {
       .run(receipt.receipt, parcel.id, receipt.flight, JSON.stringify(receipt));
   }
 
+  groupView(group) {
+    const members = group.members.map(member => {
+      const row = this.versioned(member.parcel);
+      const parcel = row ? JSON.parse(row.json) : null;
+      return {
+        parcel: member.parcel,
+        grams: member.grams,
+        handling: member.handling,
+        stage: parcel?.stage ?? 'open',
+        receipt: parcel?.dispatch?.receipt ?? null,
+        version: row?.version ?? 0
+      };
+    });
+    return {
+      id: group.id,
+      flight: group.flight,
+      deadline: group.deadline,
+      stage: group.stage,
+      settledAt: group.settledAt ?? null,
+      members
+    };
+  }
+
+  groupList() {
+    const now = this.clock().toISOString();
+    this.settleOutside(now);
+    return this.allGroups().sort((left, right) => left.id.localeCompare(right.id, 'en'))
+      .map(group => this.groupView(group));
+  }
+
+  groupDetail(rawId) {
+    const id = code(rawId, '团组单号');
+    this.settleOutside(this.clock().toISOString());
+    const group = this.groupRow(id);
+    if (!group) throw notFound('团组承诺');
+    const events = this.database.prepare(`
+      SELECT seq,action,stamp FROM group_journal WHERE group_id=? ORDER BY seq DESC LIMIT 16
+    `).all(id).map(row => ({ ...row }));
+    return { ...this.groupView(group), events };
+  }
+
   page(options = {}) {
     const { waiting = '', after = '', epoch = undefined, limit = 12 } = options;
     integer(limit, '每页容量', 1, 25);
     if (after) code(after, '翻页位置');
     if (waiting) choice(waiting, '待办范围',
       ['scan', 'discrepancy', 'customs', 'security', 'ramp', 'allocated', 'dispatched']);
+    this.settleOutside(this.clock().toISOString());
     this.database.exec('BEGIN');
     try {
       const current = this.epoch();
@@ -198,8 +402,10 @@ export class Ledger {
   detail(id) {
     const row = this.versioned(code(id, '货箱'));
     if (!row) throw notFound('货箱');
-    const parcel = JSON.parse(row.json);
-    return { ...parcel, version: row.version, readiness: readiness(parcel) };
+    this.settleOutside(this.clock().toISOString());
+    const current = this.versioned(id);
+    const parcel = JSON.parse(current.json);
+    return { ...parcel, version: current.version, readiness: readiness(parcel) };
   }
 
   history(id, before = Number.MAX_SAFE_INTEGER) {
@@ -226,7 +432,13 @@ export class Ledger {
   }
 
   flights() {
-    return flightCatalog.map(flight => ({ ...flight, ...flightUsage(this.flightParcels(flight.id)) }));
+    const now = this.clock().toISOString();
+    this.settleOutside(now);
+    const live = this.liveGroupIds(now);
+    return flightCatalog.map(flight => ({
+      ...flight,
+      ...flightUsage(this.flightParcels(flight.id), live)
+    }));
   }
 
   receipt(rawId) {

@@ -6,6 +6,7 @@ export function receiptView(receipt) {
     facts([
       '回执 ' + receipt.receipt,
       '航班 ' + receipt.flight + ' · 封签 ' + receipt.seal,
+      ...(receipt.group ? ['团组单号 ' + receipt.group] : []),
       '申报第 ' + receipt.revision + ' 版 · ' + receipt.grams + ' g',
       '交接时点 ' + receipt.occurredAt,
       ...receipt.lines.map(line => line.id + ' · ' + line.label + ' · ' + line.units + ' 件 · ' + line.checked.reason),
@@ -19,8 +20,13 @@ export async function render(parcel, context) {
   const panel = node('div');
   panel.append(node('h3', '航班额度与装载'));
   if (parcel.allocation) {
-    const { seal, flight } = parcel.allocation;
-    panel.append(node('p', '已预留 ' + flight + ' · ' + parcel.allocation.grams + ' g'));
+    const { seal, flight, group } = parcel.allocation;
+    panel.append(node('p', '已预留 ' + flight + ' · ' + parcel.allocation.grams + ' g'
+      + (group ? ' · 团组 ' + group : '')));
+    if (group) {
+      panel.append(node('p', '团组成员不能单独解除预留或交接，请在“团组订舱”中凭团组单号办理子集交接；截止后未兑现份额自动退回航班可用池。', 'note'));
+      return panel;
+    }
     panel.append(actionForm('确认交接', [
       { name: 'seal', label: '交接封签', initial: seal },
       { name: 'receipt', label: '承运回执编码' }

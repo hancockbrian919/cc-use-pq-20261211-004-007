@@ -1,4 +1,4 @@
-import { code, integer, text, object, choice, conflict, requireFact, requireOpen, cargoClasses } from './terms.js';
+import { code, integer, text, object, choice, conflict, requireFact, requireOpen, requireWorkable, cargoClasses } from './terms.js';
 
 const itemFields = ['id', 'label', 'units', 'grams', 'regime', 'handling'];
 
@@ -75,7 +75,7 @@ function measuredCounts(items, counts) {
 }
 
 export function recordScan(parcel, input, actor) {
-  requireOpen(parcel);
+  requireWorkable(parcel);
   object(input, '复核扫描', ['seal', 'grams', 'counts']);
   const seal = code(input.seal, '扫码封签');
   const grams = integer(input.grams, '实测总克重', 1, 1000000);

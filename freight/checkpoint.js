@@ -1,10 +1,10 @@
-import { code, choice, conflict, object, text, requireFact, requireOpen } from './terms.js';
+import { code, choice, conflict, object, text, requireFact, requireWorkable } from './terms.js';
 import { declarationSummary } from './declarations.js';
 
 const outcomes = ['pass', 'hold'];
 
 function scanned(parcel) {
-  requireOpen(parcel);
+  requireWorkable(parcel);
   conflict(parcel.scan && parcel.scan.discrepancies.length === 0,
     'SCAN_REQUIRED', '须有无差异的当前实扫记录');
 }

@@ -17,7 +17,9 @@ const roleFor = {
   inspect: 'security',
   allocate: 'ramp',
   release: 'ramp',
-  dispatch: 'ramp'
+  dispatch: 'ramp',
+  bookGroup: 'ramp',
+  groupDispatch: 'ramp'
 };
 
 export function operator(ledger, prefix = 'REQ') {
@@ -61,7 +63,34 @@ export function operator(ledger, prefix = 'REQ') {
     receipt,
     flight
   });
-  return { command, submit, box, scan, decide, inspect, prepare, reserve, handOver };
+  const versionOf = id => ledger.detail(id).version;
+  const book = (group, members, flight = 'ZX-610', deadline = '2026-12-11T06:00:00.000Z') =>
+    ledger.execute({
+      request: prefix + '-GRP-' + ++sequence,
+      parcel: members[0],
+      version: versionOf(members[0]),
+      role: 'ramp',
+      action: 'bookGroup',
+      data: { group, flight, deadline, members }
+    });
+  const handGroup = (group, handoffs, anchor = handoffs[0].parcel) =>
+    ledger.execute({
+      request: prefix + '-GH-' + ++sequence,
+      parcel: anchor,
+      version: versionOf(anchor),
+      role: 'ramp',
+      action: 'groupDispatch',
+      data: { group, handoffs }
+    });
+  const groupHandoff = (group, members, receipts) => handGroup(group, members.map((id, index) => ({
+    parcel: id,
+    seal: ledger.detail(id).seal,
+    receipt: receipts[index]
+  })));
+  return {
+    command, submit, box, scan, decide, inspect, prepare, reserve, handOver,
+    book, handGroup, groupHandoff, versionOf
+  };
 }
 
 export function refuses(action, errorCode, fields = {}) {

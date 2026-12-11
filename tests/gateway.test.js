@@ -130,6 +130,45 @@ test('immutable manifest cursor and receipt queries share a single committed han
   assert.equal(active.reserved, 0);
 });
 
+test('group booking and subset handoff flow through the HTTP API with idempotent retries', async context => {
+  const { send, prepare, box, ledger, command } = await service(context);
+  prepare('BOX-H1'); prepare('BOX-H2'); box('BOX-H3');
+  const booking = command('BOX-H1', 'bookGroup', {
+    group: 'GRP-WEB', flight: 'ZX-610', deadline: '2026-12-11T06:00:00.000Z',
+    members: ['BOX-H1', 'BOX-H2', 'BOX-H3']
+  });
+  const booked = await payload(send, '/api/commands', 201, post(booking));
+  assert.equal(booked.group.id, 'GRP-WEB');
+  assert.equal(booked.parcels.length, 3);
+  assert.deepEqual((await payload(send, '/api/groups', 200)).map(group => group.id), ['GRP-WEB']);
+  const detail = await payload(send, '/api/groups/GRP-WEB', 200);
+  assert.equal(detail.flight, 'ZX-610');
+  assert.equal(detail.members[2].stage, 'allocated');
+  assert.equal((await payload(send, '/api/groups/GRP-GONE', 404)).code, 'NOT_FOUND');
+
+  const handoff = command('BOX-H1', 'groupDispatch', {
+    group: 'GRP-WEB',
+    handoffs: [
+      { parcel: 'BOX-H1', seal: 'SEAL-1', receipt: 'RCPT-W1' },
+      { parcel: 'BOX-H2', seal: 'SEAL-1', receipt: 'RCPT-W2' }
+    ]
+  });
+  const handed = await payload(send, '/api/commands', 201, post(handoff));
+  assert.deepEqual(handed.parcels.map(parcel => parcel.receipt), ['RCPT-W1', 'RCPT-W2']);
+  // exact retry returns the stored result instead of deducting twice
+  const replay = await payload(send, '/api/commands', 200, post(handoff));
+  assert.equal(replay.replayed, true);
+  const receipt = await payload(send, '/api/receipts/RCPT-W1', 200);
+  assert.equal(receipt.group, 'GRP-WEB');
+  const flight = (await payload(send, '/api/flights', 200)).find(item => item.id === 'ZX-610');
+  assert.equal(flight.handedOver, 2);
+  assert.equal(flight.reserved, 1);
+  // wrong role is rejected at the protocol layer for group actions too
+  assert.equal((await payload(send, '/api/commands', 422,
+    post({ ...booking, request: 'REQ-ROLE-GRP', role: 'customs' }))).code, 'WRONG_ROLE');
+  assert.equal(ledger.groupDetail('GRP-WEB').events.length, 2);
+});
+
 test('browser assets expose only built public resources with mode-specific caching', async context => {
   const { send, assets } = await service(context);
   for (const mode of ['split', 'single']) {

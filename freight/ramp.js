@@ -8,9 +8,13 @@ export const flightCatalog = Object.freeze([
   Object.freeze({ id: 'ZX-615', gate: '南侧 1', allowance: 25000, controlledAllowance: 10000 })
 ]);
 
-export function flightUsage(parcels) {
+export function flightUsage(parcels, liveGroupIds = null) {
   const total = { grams: 0, controlledGrams: 0, reserved: 0, handedOver: 0 };
   for (const parcel of parcels) {
+    // Expired groups return only their undelivered reservations; frozen
+    // handoffs keep their real flight load and must stay in the totals.
+    if (liveGroupIds && parcel.stage !== 'dispatched' && parcel.allocation?.group
+      && !liveGroupIds.has(parcel.allocation.group)) continue;
     total.grams += parcel.allocation.grams;
     if (parcel.allocation.handling === 'controlled') total.controlledGrams += parcel.allocation.grams;
     if (parcel.stage === 'dispatched') total.handedOver += 1;
@@ -25,12 +29,12 @@ export function flightById(id) {
   return flight;
 }
 
-export function allocate(parcel, input, currentParcels) {
+export function allocate(parcel, input, currentParcels, liveGroupIds = null) {
   requireOpen(parcel);
   requireCleared(parcel);
   object(input, '预留', ['flight']);
   const flight = flightById(input.flight);
-  const allocated = flightUsage(currentParcels);
+  const allocated = flightUsage(currentParcels, liveGroupIds);
   const grams = parcel.scan.grams;
   const handling = declarationSummary(parcel).handling;
 
@@ -50,12 +54,14 @@ export function allocate(parcel, input, currentParcels) {
 
 export function release(parcel, input) {
   conflict(parcel.stage === 'allocated', 'NOT_RESERVED', '只有尚未交接的预留可以解除');
+  conflict(!parcel.allocation.group, 'GROUP_PARCEL', '团组成员的预留须随团组承诺兑现或到期退还');
   object(input, '解除预留', ['reason']);
   return { ...parcel, stage: 'open', allocation: null, releaseReason: text(input.reason, '解除依据') };
 }
 
 export function dispatch(parcel, input, actor, occurredAt) {
   conflict(parcel.stage === 'allocated', 'NOT_RESERVED', '须预留航班才可交接');
+  conflict(!parcel.allocation.group, 'GROUP_PARCEL', '团组成员须凭团组单号办理团组交接');
   requireCleared(parcel);
   object(input, '装载交接', ['seal', 'flight', 'receipt']);
   const seal = code(input.seal, '交接封签');
@@ -83,6 +89,7 @@ export function frozenHandoff(parcel) {
     receipt: signed.receipt,
     parcelId: parcel.id,
     flight: signed.flight,
+    group: signed.group ?? null,
     seal: signed.seal,
     occurredAt: signed.occurredAt,
     signedBy: signed.actor,

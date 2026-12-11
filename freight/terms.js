@@ -48,9 +48,15 @@ export function object(value, label, fields, optional = []) {
   return value;
 }
 
-export function requireOpen(parcel) {
-  conflict(parcel.stage === 'open', 'PARCEL_LOCKED', '须先解除预留，且已交接货物不可改动',
-    { stage: parcel.stage });
+export function requireOpen(parcel, label = '须先解除预留，且已交接货物不可改动') {
+  conflict(parcel.stage === 'open', 'PARCEL_LOCKED', label, { stage: parcel.stage });
+}
+
+// Group members keep their promise seat while later inspection seats finish their work.
+export function requireWorkable(parcel) {
+  conflict(parcel.stage === 'open'
+    || (parcel.stage === 'allocated' && Boolean(parcel.allocation.group)),
+    'PARCEL_LOCKED', '须先解除预留，且已交接货物不可改动', { stage: parcel.stage });
 }
 
 export function notFound(label) {

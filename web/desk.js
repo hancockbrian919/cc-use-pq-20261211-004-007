@@ -20,6 +20,19 @@ const panels = {
   history: ['处理记录', () => import('./panels/history.js')]
 };
 
+async function postCommand(body) {
+  const fingerprint = JSON.stringify(body);
+  const id = sessionCommand?.fingerprint === fingerprint ? sessionCommand.id : requestCode();
+  sessionCommand = { id, fingerprint };
+  const result = await request('/api/commands', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ request: id, ...body })
+  });
+  if (sessionCommand?.id === id) sessionCommand = undefined;
+  return result;
+}
+
 async function queue(continued = false, recovered = false) {
   const turn = ++pageGeneration;
   const query = new URLSearchParams({ waiting: filter.value });
@@ -130,16 +143,8 @@ function requestCode() {
 }
 
 async function submit(role, action, data, parcel, allowed) {
-  const body = { parcel: parcel.id, version: parcel.version, role, action, data };
-  const fingerprint = JSON.stringify(body);
-  const requestId = sessionCommand?.fingerprint === fingerprint ? sessionCommand.id : requestCode();
-  sessionCommand = { id: requestId, fingerprint };
   try {
-    await request('/api/commands', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ request: requestId, ...body })
-    });
+    await postCommand({ parcel: parcel.id, version: parcel.version, role, action, data });
   } catch (error) {
     if (error.code === 'STALE_VERSION' && allowed()) {
       await selectParcel(parcel.id);
@@ -149,7 +154,6 @@ async function submit(role, action, data, parcel, allowed) {
     }
     throw error;
   }
-  if (sessionCommand?.id === requestId) sessionCommand = undefined;
   if (allowed()) await selectParcel(parcel.id);
   await queue();
 }
@@ -183,6 +187,20 @@ document.querySelector('#manifest').addEventListener('click', async event => {
     const manifest = await import('./panels/manifest.js');
     if (turn !== viewGeneration) return;
     const panel = await manifest.render({ request, close });
+    if (turn === viewGeneration) workspace.replaceChildren(panel);
+  } catch (error) {
+    if (turn === viewGeneration) show(error.message, true);
+  }
+});
+document.querySelector('#groups').addEventListener('click', async event => {
+  returnFocus = event.currentTarget;
+  activeParcel = undefined;
+  const turn = ++viewGeneration;
+  show('正在读取团组订舱');
+  try {
+    const groups = await import('./panels/groups.js');
+    if (turn !== viewGeneration) return;
+    const panel = await groups.render({ request, post: postCommand, close });
     if (turn === viewGeneration) workspace.replaceChildren(panel);
   } catch (error) {
     if (turn === viewGeneration) show(error.message, true);

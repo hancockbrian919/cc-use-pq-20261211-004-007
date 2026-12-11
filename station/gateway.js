@@ -62,6 +62,7 @@ async function api(ledger, request, response, url) {
     limit: number(searchParams, 'limit', 12)
   }));
   if (pathname === '/api/flights') return json(response, ledger.flights());
+  if (pathname === '/api/groups') return json(response, ledger.groupList());
   const [, , resource, key, action, item, extra] = pathname.split('/');
   if (extra !== undefined || !key) throw notFound('查询');
   if (resource === 'parcels' && action === 'history' && item && /^\d+$/.test(item)) {
@@ -73,6 +74,7 @@ async function api(ledger, request, response, url) {
     return json(response, ledger.history(key, number(searchParams, 'before')));
   }
   if (resource === 'receipts' && !action) return json(response, ledger.receipt(key));
+  if (resource === 'groups' && !action) return json(response, ledger.groupDetail(key));
   if (resource === 'flights' && action === 'receipts') return json(response, ledger.manifest(key, {
     after: searchParams.get('after') ?? '',
     cutoff: number(searchParams, 'cutoff'),

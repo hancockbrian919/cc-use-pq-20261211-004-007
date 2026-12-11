@@ -2,7 +2,8 @@ import { button, node, waitingNames } from '../components.js';
 
 const verbs = {
   register: '登记', revise: '更正申报', scan: '实扫', decide: '清单裁决',
-  inspect: '安检', allocate: '预留', release: '解除预留', dispatch: '交接'
+  inspect: '安检', allocate: '预留', release: '解除预留', dispatch: '交接',
+  bookGroup: '团组订舱', groupDispatch: '团组交接'
 };
 
 const offices = { warehouse: '仓内', customs: '查验', security: '安检', ramp: '装载' };
