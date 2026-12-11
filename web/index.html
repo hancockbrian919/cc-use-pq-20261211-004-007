@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>航空前置货站工作台</title>
+  <link rel="stylesheet" href="./station.css">
+  <script type="module" src="./desk.js"></script>
+</head>
+<body>
+  <header class="mast"><div class="frame">
+    <p class="station-name">郑州前置货站 · 演示站</p>
+    <h1>航空前置货站工作台</h1>
+  </div></header>
+  <main class="frame">
+    <section class="queue" aria-labelledby="queue-heading">
+      <div class="section-head">
+        <h2 id="queue-heading">货箱队列</h2>
+        <div class="tablist queue-actions">
+          <button id="manifest" type="button">航班交接单</button>
+          <button id="new-parcel" type="button">登记货箱</button>
+        </div>
+      </div>
+      <div class="filters">
+        <form id="find">
+          <label for="scan-input">货箱编码</label>
+          <div class="join">
+            <input id="scan-input" placeholder="例如 BOX-001" autocomplete="off" required maxlength="28">
+            <button>打开</button>
+          </div>
+        </form>
+        <label class="queue-filter">待办范围
+          <select id="filter">
+            <option value="">全部货箱</option>
+            <option value="scan">待实扫</option>
+            <option value="discrepancy">实扫有差异</option>
+            <option value="customs">待清单查验</option>
+            <option value="security">待安检</option>
+            <option value="ramp">可预留</option>
+            <option value="allocated">已预留</option>
+            <option value="dispatched">已交接</option>
+          </select>
+        </label>
+      </div>
+      <p id="queue-status" class="note" aria-live="polite">正在读取队列</p>
+      <ul id="queue-list" aria-label="货箱"></ul>
+      <button id="next" type="button" hidden>下一页</button>
+    </section>
+    <section id="workspace" class="workspace" aria-live="polite" hidden></section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "airside-handoff-desk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.23.4" },
+  "scripts": {
+    "start": "node station/start.js",
+    "test": "node --test tests/*.test.js",
+    "build": "node bench/build.js",
+    "acceptance": "node bench/acceptance.js"
+  },
+  "dependencies": {
+    "playwright-core": "1.56.0",
+    "rollup": "3.29.5"
+  }
+}
